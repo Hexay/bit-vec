@@ -165,6 +165,13 @@ pub trait BitBlock:
     }
     /// Convert a byte into this type (lowest-order bits set)
     fn from_byte(byte: u8) -> Self;
+    /// Get the lowest-order 8 bits
+    #[inline]
+    fn to_byte(self) -> u8 {
+        (0..8)
+            .filter(|&i| (self >> i) & Self::one() != Self::zero())
+            .fold(0, |byte, i| byte | 1 << i)
+    }
     /// Count the number of 1's in the bitwise repr
     fn count_ones(self) -> usize;
     /// Count the number of 0's in the bitwise repr
@@ -184,6 +191,8 @@ macro_rules! bit_block_impl {
             fn bits() -> usize { $size }
             #[inline]
             fn from_byte(byte: u8) -> Self { $t::from(byte) }
+            #[inline]
+            fn to_byte(self) -> u8 { self as u8 }
             #[inline]
             fn count_ones(self) -> usize { self.count_ones() as usize }
             #[inline]
@@ -1545,18 +1554,12 @@ impl<B: BitBlock> BitVec<B> {
     pub fn to_bytes(&self) -> Vec<u8> {
         self.ensure_invariant();
 
-        let len = self.nbits / 8 + if self.nbits % 8 == 0 { 0 } else { 1 };
+        let len = self.nbits.div_ceil(8);
         let mut result = Vec::with_capacity(len);
-
-        for byte_idx in 0..len {
-            let mut byte = 0u8;
-            for bit_idx in 0..8 {
-                let offset = byte_idx * 8 + bit_idx;
-                if offset < self.nbits && self[offset] {
-                    byte |= 1 << bit_idx;
-                }
-            }
-            result.push(util::reverse_bits(byte));
+        for &block in &self.storage {
+            let block_bytes = cmp::min(B::bytes(), len - result.len());
+            let bytes = (0..block_bytes).map(|i| (block >> (i * 8)).to_byte());
+            result.extend(bytes.map(util::reverse_bits));
         }
 
         result
@@ -2117,19 +2120,15 @@ impl<B: BitBlock> Ord for BitVec<B> {
     fn cmp(&self, other: &Self) -> Ordering {
         self.ensure_invariant();
         debug_assert!(other.is_last_block_fixed());
-        let mut a = self.iter();
-        let mut b = other.iter();
-        loop {
-            match (a.next(), b.next()) {
-                (Some(x), Some(y)) => match x.cmp(&y) {
-                    Ordering::Equal => {}
-                    otherwise => return otherwise,
-                },
-                (None, None) => return Ordering::Equal,
-                (None, _) => return Ordering::Less,
-                (_, None) => return Ordering::Greater,
+        for (a, b) in self.blocks().zip(other.blocks()) {
+            let diff = a ^ b;
+            if diff != B::zero() {
+                // If this bit is past the end of the shorter vector, it is set in the longer one.
+                let first_diff = diff & !(diff - B::one());
+                return (a & first_diff).cmp(&(b & first_diff));
             }
         }
+        self.nbits.cmp(&other.nbits)
     }
 }
 
@@ -3000,6 +2999,36 @@ mod tests {
         b.set(2, true);
         assert!(b > a && b >= a);
         assert!(a < b && a <= b);
+    }
+
+    fn check_ord_and_to_bytes<B: crate::BitBlock>() {
+        let mut vecs = Vec::new();
+        for len in [0, 1, 7, 8, 9, 31, 32, 33, 63, 64, 65, 130] {
+            vecs.push(BitVec::<B>::from_elem_general(len, false));
+            vecs.push(BitVec::<B>::from_elem_general(len, true));
+            vecs.push(BitVec::<B>::from_fn_general(len, |i| i % 3 == 0));
+            vecs.push(BitVec::<B>::from_fn_general(len, |i| i + 1 == len));
+        }
+        for a in &vecs {
+            let bytes = a.to_bytes();
+            assert_eq!(bytes.len(), a.len().div_ceil(8));
+            let from_bytes = BitVec::<B>::from_bytes_general(&bytes);
+            assert!(from_bytes.iter().take(a.len()).eq(a.iter()));
+            assert!(from_bytes.iter().skip(a.len()).all(|bit| !bit));
+
+            for b in &vecs {
+                assert_eq!(a.cmp(b), a.iter().cmp(b.iter()), "{} {}", a, b);
+            }
+        }
+    }
+
+    #[test]
+    fn test_ord_and_to_bytes_for_all_blocks() {
+        check_ord_and_to_bytes::<u8>();
+        check_ord_and_to_bytes::<u16>();
+        check_ord_and_to_bytes::<u32>();
+        check_ord_and_to_bytes::<u64>();
+        check_ord_and_to_bytes::<usize>();
     }
 
     #[test]
